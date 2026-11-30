@@ -68,7 +68,7 @@ func TestViewerArgsPerViewerAndTarget(t *testing.T) {
 }
 
 func TestSpiceTargetIsReadyOnceSomethingAcceptsConnections(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "vm.sock")
+	sock := filepath.Join(socketDir(t), "vm.sock")
 	if (SpiceTarget{Socket: sock}).Ready() {
 		t.Fatal("ready before anything listens")
 	}
