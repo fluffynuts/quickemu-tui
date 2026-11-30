@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,7 +34,7 @@ func gathered(t *testing.T, vm qemu.VM) vmInfo {
 	var info vmInfo
 	// the child can be part way through exec, with no command line yet
 	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		info = gatherCmd([]qemu.VM{vm})().(infoMsg)[vm.ConfPath]
+		info = gatherCmd([]qemu.VM{vm}, nil)().(infoMsg)[vm.ConfPath]
 		if info.status.IsUp() {
 			break
 		}
@@ -82,7 +83,54 @@ func TestGatherFindsNoSpiceForAStoppedVM(t *testing.T) {
 	m := newMouseModel(t, "alpha")
 	vm := m.vms[0]
 	must(t, os.WriteFile(vm.ConfPath, []byte("display=\"spice\"\n"), 0o644))
-	if info := gatherCmd([]qemu.VM{vm})().(infoMsg)[vm.ConfPath]; !info.spice.IsZero() {
+	if info := gatherCmd([]qemu.VM{vm}, nil)().(infoMsg)[vm.ConfPath]; !info.spice.IsZero() {
 		t.Errorf("spice %+v for a VM that isn't running", info.spice)
+	}
+}
+
+func TestGatherProbesSpiceOnlyForVMsWhoseViewerIsAwaited(t *testing.T) {
+	m := newMouseModel(t, "alpha")
+	vm := m.vms[0]
+	fakeQemu(t, vm, "-spice", "disable-ticketing=on,unix=on,addr=alpha/alpha.sock")
+	listener, err := net.Listen("unix", filepath.Join(vm.BaseDir(), "alpha", "alpha.sock"))
+	must(t, err)
+	defer listener.Close()
+
+	for name, awaiting := range map[string]map[string]bool{
+		"awaited":     {vm.ConfPath: true},
+		"not awaited": nil,
+	} {
+		var info vmInfo
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			info = gatherCmd([]qemu.VM{vm}, awaiting)().(infoMsg)[vm.ConfPath]
+			if info.status.IsUp() && !info.spice.IsZero() {
+				break
+			}
+		}
+		if want := name == "awaited"; info.spiceReady != want {
+			t.Errorf("%s: spiceReady = %v, want %v (%+v)", name, info.spiceReady, want, info)
+		}
+	}
+}
+
+func TestPollingProbesSpiceForTheVMsBeingWaitedFor(t *testing.T) {
+	m := newMouseModel(t, "alpha")
+	vm := m.vms[0]
+	fakeQemu(t, vm, "-spice", "disable-ticketing=on,unix=on,addr=alpha/alpha.sock")
+	listener, err := net.Listen("unix", filepath.Join(vm.BaseDir(), "alpha", "alpha.sock"))
+	must(t, err)
+	defer listener.Close()
+	m.viewerWaits[vm.ConfPath] = viewerWait{due: time.Now().Add(time.Minute)}
+
+	var info vmInfo
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		m.pollInFlight = false
+		info = m.pollNow()().(infoMsg)[vm.ConfPath]
+		if info.status.IsUp() && !info.spice.IsZero() {
+			break
+		}
+	}
+	if !info.spiceReady {
+		t.Errorf("polling didn't probe SPICE for a VM being waited for: %+v", info)
 	}
 }

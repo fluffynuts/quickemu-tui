@@ -2,12 +2,15 @@ package qemu
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // SpiceTarget is where a running VM's SPICE server listens: a unix socket, or
@@ -19,6 +22,32 @@ type SpiceTarget struct {
 
 func (t SpiceTarget) IsZero() bool {
 	return t == SpiceTarget{}
+}
+
+// CanFindRunningSpice is whether RunningSpice can work on this OS: it reads
+// the qemu process's command line from /proc.
+const CanFindRunningSpice = runtime.GOOS == "linux"
+
+// QuickemuHasViewerOption is whether quickemu has the --viewer option, which
+// older versions lack; they always open a viewer themselves, straight after
+// starting qemu and so possibly before SPICE is listening.
+func QuickemuHasViewerOption(quickemu string) bool {
+	out, err := runCommand("", 10*time.Second, quickemu, "--help")
+	return err == nil && strings.Contains(out, "--viewer")
+}
+
+// Ready is whether something is accepting connections at t.
+func (t SpiceTarget) Ready() bool {
+	network, address := "unix", t.Socket
+	if t.Socket == "" {
+		network, address = "tcp", net.JoinHostPort("localhost", strconv.Itoa(t.Port))
+	}
+	conn, err := net.DialTimeout(network, address, time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
 }
 
 // RunningSpice is where the running qemu of v serves SPICE, read from the

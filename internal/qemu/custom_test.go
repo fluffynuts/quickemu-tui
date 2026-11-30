@@ -24,11 +24,11 @@ func TestISOFileNameAndSuggestedVMName(t *testing.T) {
 	for source, want := range map[string]struct{ file, name string }{
 		"https://mirror.example.org/pub/distro-1.2-amd64.iso":          {"distro-1.2-amd64.iso", "distro-1.2-amd64"},
 		"https://mirror.example.org/pub/My%20Distro.iso?mirror=3#frag": {"My_Distro.iso", "My_Distro"},
-		"http://host/download/":                 {"download", "download"},
-		"https://host/":                         {"installer.iso", "installer"},
-		"/home/u/Downloads/some distro (1).iso": {"some_distro__1_.iso", "some_distro__1_"},
-		"~/dl/.hidden.iso":                      {"hidden.iso", "hidden"},
-		"/x/odd+name.img":                       {"odd+name.img", "odd-name"},
+		"http://host/download/":                                        {"download", "download"},
+		"https://host/":                                                {"installer.iso", "installer"},
+		"/home/u/Downloads/some distro (1).iso":                        {"some_distro__1_.iso", "some_distro__1_"},
+		"~/dl/.hidden.iso":                                             {"hidden.iso", "hidden"},
+		"/x/odd+name.img":                                              {"odd+name.img", "odd-name"},
 	} {
 		if got := ISOFileName(source); got != want.file {
 			t.Errorf("ISOFileName(%q) = %q, want %q", source, got, want.file)

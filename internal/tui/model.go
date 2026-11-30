@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	pollInterval  = 2500 * time.Millisecond
-	statusTimeout = time.Second
-	logTailBytes  = 128 * 1024
+	pollInterval   = 2500 * time.Millisecond
+	spiceWaitLimit = 2 * time.Minute // how long to wait for a started VM's SPICE server
+	statusTimeout  = time.Second
+	logTailBytes   = 128 * 1024
 )
 
 type mode int
@@ -79,7 +80,17 @@ type vmInfo struct {
 	paths  qemu.Paths
 	ports  map[string]int
 	spice  qemu.SpiceTarget // where the running qemu serves SPICE, if it does
-	err    error
+	// spiceReady is whether that endpoint accepts connections; only probed for
+	// a VM whose viewer is being waited for
+	spiceReady bool
+	err        error
+}
+
+type viewerWait struct {
+	due time.Time
+	// seenUp is whether the VM has answered yet: one that hasn't isn't
+	// stopped, only still booting
+	seenUp bool
 }
 
 type diskState struct {
@@ -99,6 +110,12 @@ type Model struct {
 	infos     map[string]vmInfo
 	disks     map[string]diskState
 	launching map[string]bool
+	// viewerWaits are the freshly started VMs whose viewer we open once their
+	// SPICE server accepts connections
+	viewerWaits map[string]viewerWait
+	// quickemuHasViewer caches, per quickemu path, whether it has --viewer:
+	// asking runs quickemu, which can be slow
+	quickemuHasViewer map[string]bool
 
 	cursor     int
 	snapCursor int
@@ -256,20 +273,22 @@ func New(opts Options) Model {
 
 	bg, stopBg := context.WithCancel(context.Background())
 	m := Model{
-		bg:           bg,
-		stopBg:       stopBg,
-		opts:         opts,
-		infos:        make(map[string]vmInfo),
-		disks:        make(map[string]diskState),
-		launching:    make(map[string]bool),
-		relDates:     make(map[string]qemu.ReleaseDates),
-		spin:         sp,
-		input:        ti,
-		logView:      viewport.New(80, 20),
-		errView:      viewport.New(80, 10),
-		defaults:     opts.Defaults,
-		defInput:     newDefaultsInput(),
-		pollInFlight: true, // Init issues the first poll
+		bg:                bg,
+		stopBg:            stopBg,
+		opts:              opts,
+		infos:             make(map[string]vmInfo),
+		disks:             make(map[string]diskState),
+		launching:         make(map[string]bool),
+		viewerWaits:       make(map[string]viewerWait),
+		quickemuHasViewer: make(map[string]bool),
+		relDates:          make(map[string]qemu.ReleaseDates),
+		spin:              sp,
+		input:             ti,
+		logView:           viewport.New(80, 20),
+		errView:           viewport.New(80, 10),
+		defaults:          opts.Defaults,
+		defInput:          newDefaultsInput(),
+		pollInFlight:      true, // Init issues the first poll
 	}
 	// Init reads the cached catalog, which decides when to ask quickget;
 	// without a cache to read, it asks quickget straight away
@@ -280,7 +299,7 @@ func New(opts Options) Model {
 
 // Init starts polling.
 func (m Model) Init() tea.Cmd {
-	return batch(tick(), gatherCmd(m.vms), m.loadSelectedDisk(),
+	return batch(tick(), gatherCmd(m.vms, m.awaitingViewer()), m.loadSelectedDisk(),
 		m.initCatalogCmd(), m.checkUpdateCmd())
 }
 
@@ -335,7 +354,7 @@ func tick() tea.Cmd {
 	return tea.Tick(pollInterval, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
-func gatherCmd(vms []qemu.VM) tea.Cmd {
+func gatherCmd(vms []qemu.VM, awaitingViewer map[string]bool) tea.Cmd {
 	vms = append([]qemu.VM(nil), vms...)
 	return func() tea.Msg {
 		statuses := qemu.QueryAll(vms, statusTimeout)
@@ -349,6 +368,7 @@ func gatherCmd(vms []qemu.VM) tea.Cmd {
 			info.ports = qemu.ReadPorts(vm)
 			if info.status.IsUp() {
 				info.spice, _ = qemu.RunningSpice(vm)
+				info.spiceReady = awaitingViewer[vm.ConfPath] && !info.spice.IsZero() && info.spice.Ready()
 			}
 			infos[vm.ConfPath] = info
 		}
@@ -470,7 +490,7 @@ func (m *Model) pollNow() tea.Cmd {
 		return nil
 	}
 	m.pollInFlight = true
-	return gatherCmd(m.vms)
+	return gatherCmd(m.vms, m.awaitingViewer())
 }
 
 func (m *Model) rediscover() {
@@ -511,6 +531,46 @@ func (m *Model) startOpNote(label string, vm qemu.VM, after opDoneMsg, fn func()
 	})
 }
 
+func (m *Model) awaitingViewer() map[string]bool {
+	waiting := make(map[string]bool, len(m.viewerWaits))
+	for conf := range m.viewerWaits {
+		waiting[conf] = true
+	}
+	return waiting
+}
+
+// viewerOptionMsg is the answer to whether a quickemu has --viewer, with what
+// the start that asked needs to carry on.
+type viewerOptionMsg struct {
+	vm       qemu.VM
+	quickemu string
+	has      bool
+	added    []string
+	mergeErr error
+}
+
+// wantsOwnViewer is whether vm's viewer is ours to open, rather than quickemu's:
+// when it uses SPICE, we can find where it listens, and there is a viewer.
+func (m *Model) wantsOwnViewer(vm qemu.VM) bool {
+	conf, err := vm.Conf()
+	if err != nil || conf["display"] != "spice" || !qemu.CanFindRunningSpice {
+		return false
+	}
+	_, err = qemu.FindSpiceViewer()
+	return err == nil
+}
+
+// deferViewer starts the wait for vm's SPICE server and returns the arguments
+// that turn quickemu's own viewer off, or, if quickemu is too old to have that
+// option, no arguments and a note for the flash.
+func (m *Model) deferViewer(vm qemu.VM, hasViewerOption bool) (args []string, flash string) {
+	if !hasViewerOption {
+		return nil, " Your quickemu is out of date (it has no --viewer option): its viewer may open before SPICE is ready. Please update quickemu."
+	}
+	m.viewerWaits[vm.ConfPath] = viewerWait{due: time.Now().Add(spiceWaitLimit)}
+	return []string{"--viewer", "none"}, ""
+}
+
 func (m *Model) startVM(vm qemu.VM) tea.Cmd {
 	q, err := qemu.FindQuickemu(m.opts.Quickemu)
 	if err != nil {
@@ -519,25 +579,80 @@ func (m *Model) startVM(vm qemu.VM) tea.Cmd {
 	}
 	// fill in the user's default options the conf hasn't set (never overriding it)
 	added, mergeErr := applyDefaultsTo(m.defaults, vm.ConfPath)
+	return m.launch(vm, q, added, mergeErr)
+}
+
+// launch starts quickemu for vm. The first time a SPICE VM is started, it asks
+// quickemu whether it has --viewer in the background and carries on from
+// viewerOptionMsg; the answer is kept for later starts.
+func (m *Model) launch(vm qemu.VM, q string, added []string, mergeErr error) tea.Cmd {
+	hasViewerOption := false
+	ownViewer := m.wantsOwnViewer(vm)
+	if ownViewer {
+		known := false
+		hasViewerOption, known = m.quickemuHasViewer[q]
+		if !known {
+			m.launching[vm.ConfPath] = true // so nobody starts it twice meanwhile
+			m.setFlash("Checking quickemu before starting "+vm.Name()+"…", false)
+			return func() tea.Msg {
+				return viewerOptionMsg{vm: vm, quickemu: q, has: qemu.QuickemuHasViewerOption(q), added: added, mergeErr: mergeErr}
+			}
+		}
+	}
 	var args []string
 	if conf, err := vm.Conf(); err == nil && conf["fullscreen"] == "on" {
 		// quickemu only takes fullscreen on the command line
 		args = append(args, "--fullscreen")
 	}
+	var outdated string
+	if ownViewer {
+		var viewerArgs []string
+		viewerArgs, outdated = m.deferViewer(vm, hasViewerOption)
+		args = append(args, viewerArgs...)
+	}
 	cmd, err := qemu.Start(vm, q, args...)
 	if err != nil {
+		delete(m.viewerWaits, vm.ConfPath)
+		delete(m.launching, vm.ConfPath)
 		m.setFlash("Starting "+vm.Name()+" failed: "+firstLine(err.Error()), true)
 		m.showError("Starting "+vm.Name()+" failed", err.Error())
 		return nil
 	}
 	conf := vm.ConfPath
 	m.launching[conf] = true
-	m.setFlash("Starting "+vm.Name()+"…"+defaultsNote(added, mergeErr), mergeErr != nil)
+	m.setFlash("Starting "+vm.Name()+"…"+defaultsNote(added, mergeErr)+outdated, mergeErr != nil || outdated != "")
 	return batch(
 		m.ensureSpin(),
 		func() tea.Msg { return launchExitedMsg{conf: conf, err: cmd.Wait()} },
 		tea.Tick(1500*time.Millisecond, func(time.Time) tea.Msg { return pollNowMsg{} }),
 	)
+}
+
+// openReadyViewers opens the viewer of each VM whose SPICE server has come up
+// since it was started, and gives up on those that never do.
+func (m *Model) openReadyViewers() tea.Cmd {
+	var cmds []tea.Cmd
+	for conf, wait := range m.viewerWaits {
+		vm, ok := m.vmByConf(conf)
+		info := m.infos[conf]
+		if info.status.IsUp() && !wait.seenUp {
+			wait.seenUp = true
+			m.viewerWaits[conf] = wait
+		}
+		switch {
+		case !ok:
+			delete(m.viewerWaits, conf)
+		case info.spiceReady:
+			delete(m.viewerWaits, conf)
+			cmds = append(cmds, m.openSpiceViewer(vm, info.spice))
+		case wait.seenUp && !info.status.IsUp():
+			delete(m.viewerWaits, conf) // it was running and has stopped
+		case time.Now().After(wait.due):
+			delete(m.viewerWaits, conf)
+			m.setFlash(vm.Name()+" has no SPICE server to connect to yet: use the SPICE viewer item in its menu once it's up", true)
+		}
+	}
+	return batch(cmds...)
 }
 
 // openSpiceViewer attaches a SPICE viewer to the running vm: closing a viewer
@@ -711,7 +826,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				delete(m.launching, conf)
 			}
 		}
-		return m, m.loadSelectedDisk() // keeps disk usage + snapshot list fresh
+		viewers := m.openReadyViewers()
+		return m, batch(viewers, m.loadSelectedDisk()) // keeps disk usage + snapshot list fresh
 
 	case diskMsg:
 		m.disks[msg.conf] = msg.state
@@ -759,9 +875,15 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, batch(cmds...)
 
+	case viewerOptionMsg:
+		m.quickemuHasViewer[msg.quickemu] = msg.has
+		cmd := m.launch(msg.vm, msg.quickemu, msg.added, msg.mergeErr)
+		return m, cmd
+
 	case launchExitedMsg:
 		delete(m.launching, msg.conf)
 		if msg.err != nil {
+			delete(m.viewerWaits, msg.conf)
 			detail := ""
 			if vm, ok := m.vmByConf(msg.conf); ok {
 				if p, err := vm.Paths(); err == nil {

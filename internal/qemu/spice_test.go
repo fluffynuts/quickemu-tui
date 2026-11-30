@@ -1,6 +1,9 @@
 package qemu
 
 import (
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -60,6 +63,53 @@ func TestViewerArgsPerViewerAndTarget(t *testing.T) {
 			if got[i] != tc.want[i] {
 				t.Errorf("%s: %v, want %v", name, got, tc.want)
 			}
+		}
+	}
+}
+
+func TestSpiceTargetIsReadyOnceSomethingAcceptsConnections(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "vm.sock")
+	if (SpiceTarget{Socket: sock}).Ready() {
+		t.Fatal("ready before anything listens")
+	}
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if !(SpiceTarget{Socket: sock}).Ready() {
+		t.Error("a listening unix socket isn't ready")
+	}
+
+	tcp, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := tcp.Addr().(*net.TCPAddr).Port
+	if !(SpiceTarget{Port: port}).Ready() {
+		t.Error("a listening port isn't ready")
+	}
+	tcp.Close()
+	if (SpiceTarget{Port: port}).Ready() {
+		t.Error("a closed port is ready")
+	}
+}
+
+func TestQuickemuHasViewerOptionOnlyIfItsHelpSaysSo(t *testing.T) {
+	dir := t.TempDir()
+	for name, tc := range map[string]struct {
+		help string
+		want bool
+	}{
+		"new": {"  --viewer <viewer>   : Choose an alternative viewer", true},
+		"old": {"  --display <display> : Select display backend", false},
+	} {
+		script := filepath.Join(dir, name)
+		if err := os.WriteFile(script, []byte("#!/bin/sh\necho '"+tc.help+"'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := QuickemuHasViewerOption(script); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
 		}
 	}
 }

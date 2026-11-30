@@ -17,6 +17,13 @@ inherits quickemu's stdout and stderr.
 - The SPICE viewer (`spicy`, else `remote-viewer`) is started the same way,
   appending to `<name>.tui-viewer.log`, which is rolled over when it passes
   1 MiB, keeping 3 files (`logroll.go`).
+- quickemu opens its own viewer 0.25s after starting qemu, without waiting for
+  SPICE to listen, so spicy sometimes fails to connect and asks where to. For
+  a `display="spice"` VM on Linux, with a viewer installed, we start quickemu
+  with `--viewer none` and open the viewer ourselves once the SPICE endpoint
+  (read from qemu's command line) accepts connections, giving up after two
+  minutes. A quickemu whose `--help` has no `--viewer` is started as before,
+  with a warning that it's out of date.
 - A VM that has been launched counts as up while it boots, so nobody
   snapshots it mid-boot (see 0004).
 - The logs dialog shows quickemu's log, the launch output and the generated
